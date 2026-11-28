@@ -1,0 +1,45 @@
+name: Bot noticias oro
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # cada 5 minutos (GitHub a veces se atrasa unos minutos)
+  workflow_dispatch:         # boton "Run workflow" para probarlo a mano
+
+permissions:
+  contents: write            # para guardar estado.json (y no repetir noticias)
+
+concurrency:
+  group: bot-oro
+  cancel-in-progress: false
+
+jobs:
+  revisar-noticias:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar
+        run: pip install -r requirements.txt
+
+      - name: Buscar noticias y avisar
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          MIN_IMPORTANCIA: ${{ vars.MIN_IMPORTANCIA || '3' }}
+        run: python bot.py
+
+      - name: Guardar memoria (estado.json)
+        if: always()
+        run: |
+          git config user.name "bot-oro"
+          git config user.email "bot-oro@users.noreply.github.com"
+          git add estado.json
+          git diff --cached --quiet || git commit -m "actualizar estado" -q
+          git pull --rebase -q || true
+          git push -q || true
