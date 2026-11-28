@@ -63,6 +63,7 @@ MIN_IMPORTANCIA = int(os.getenv("MIN_IMPORTANCIA", "3"))  # 1 = todo, 5 = solo b
 MAX_EDAD_MINUTOS = 90          # ignora noticias mas viejas que esto
 MAX_ANALISIS_POR_VUELTA = 12   # limite de consultas a DeepSeek por ejecucion
 AVISO_CALENDARIO_MIN = 30      # avisar de datos de alto impacto con esta anticipacion
+MINUTOS_SENAL_MIXTA = 30       # si un aviso contradice a otro de hace menos de esto, se marca
 HORA_ARGENTINA = timezone(timedelta(hours=-3))
 
 ARCHIVO_ESTADO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estado.json")
@@ -347,6 +348,7 @@ def una_vuelta(estado):
     nuevas.sort(key=lambda n: n["fecha"] or ahora)
     print(f"{len(nuevas)} noticias nuevas pasaron el filtro de palabras clave")
 
+    aprobadas = []  # (noticia, analisis)
     for n in nuevas[-MAX_ANALISIS_POR_VUELTA:]:
         analisis = analizar_con_deepseek(n)
         if analisis is not None:
@@ -355,9 +357,70 @@ def una_vuelta(estado):
                 continue
         elif DEEPSEEK_API_KEY:
             continue  # DeepSeek fallo: mejor no mandar ruido
-        enviar_telegram(armar_mensaje(n, analisis))
+        aprobadas.append((n, analisis))
 
+    enviar_avisos(aprobadas, estado, ahora)
     revisar_calendario(estado, ahora)
+
+
+# ----------------------------------------------------------------------------
+# SENALES MIXTAS: si hay noticias alcistas Y bajistas juntas, un solo mensaje
+# ----------------------------------------------------------------------------
+
+def direccion(analisis):
+    if not analisis:
+        return "NEUTRAL"
+    d = analisis.get("impacto", "NEUTRAL")
+    return d if d in ("ALCISTA", "BAJISTA") else "NEUTRAL"
+
+
+def mensaje_mixto(aprobadas):
+    peso = {"ALCISTA": 0, "BAJISTA": 0}
+    lineas = []
+    for n, a in aprobadas:
+        d = direccion(a)
+        imp = max(1, min(5, a["importancia"])) if a else 1
+        if d in peso:
+            peso[d] += imp
+        hora = n["fecha"].astimezone(HORA_ARGENTINA).strftime("%H:%M") if n["fecha"] else ""
+        resumen = html.escape(str(a.get("resumen", "")).strip() if a else n["titulo"])
+        link = html.escape(n["link"], quote=True)
+        abrir = f' <a href="{link}">abrir</a>' if link else ""
+        lineas.append(f"{ICONOS[d]} {'🔥' * imp} {resumen}\n<i>{html.escape(n['fuente'])} · {hora}</i>{abrir}")
+
+    if peso["ALCISTA"] > peso["BAJISTA"]:
+        balance = f"Pesa más lo 🟢 alcista ({peso['ALCISTA']} vs {peso['BAJISTA']})"
+    elif peso["BAJISTA"] > peso["ALCISTA"]:
+        balance = f"Pesa más lo 🔴 bajista ({peso['BAJISTA']} vs {peso['ALCISTA']})"
+    else:
+        balance = f"Empate ({peso['ALCISTA']} vs {peso['BAJISTA']}): sin dirección clara"
+    return (f"⚖️ <b>SEÑALES MIXTAS</b> ({len(aprobadas)} noticias)\n{balance}\n\n"
+            + "\n\n".join(lineas))
+
+
+def enviar_avisos(aprobadas, estado, ahora):
+    if not aprobadas:
+        return
+    direcciones = {direccion(a) for _, a in aprobadas}
+
+    if {"ALCISTA", "BAJISTA"} <= direcciones:
+        # En esta misma vuelta hay noticias que tiran para lados opuestos
+        enviar_telegram(mensaje_mixto(aprobadas))
+        estado["ultimo_aviso"] = {"impacto": "MIXTO", "ts": ahora.timestamp()}
+        return
+
+    for n, a in aprobadas:
+        texto = armar_mensaje(n, a)
+        d = direccion(a)
+        ultimo = estado.get("ultimo_aviso") or {}
+        minutos = (ahora.timestamp() - ultimo.get("ts", 0)) / 60
+        contrario = {"ALCISTA": "BAJISTA", "BAJISTA": "ALCISTA"}.get(d)
+        if contrario and ultimo.get("impacto") == contrario and minutos <= MINUTOS_SENAL_MIXTA:
+            # Contradice al aviso anterior, que llego hace poco
+            texto = (f"⚖️ <b>SEÑALES MIXTAS</b>: contradice el aviso {ICONOS[contrario]} "
+                     f"de hace {int(minutos)} min\n" + texto)
+        if enviar_telegram(texto) and d != "NEUTRAL":
+            estado["ultimo_aviso"] = {"impacto": d, "ts": ahora.timestamp()}
 
 
 def main():
